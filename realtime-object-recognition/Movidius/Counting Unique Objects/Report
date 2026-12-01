@@ -1,0 +1,606 @@
+# Counting Unique Objects Crossing a Virtual Line
+
+**Report date:** August 24, 2026
+**Project directory:** `/home/mahdi/realtime-object-recognition/Movidius/Counting Unique Objects`
+**Target hardware:** Raspberry Pi 4 and Intel Movidius Neural Compute Stick v1
+**Inference software:** OpenVINO 2020.3, OpenCV DNN, and MobileNet-SSD FP16
+**Dependencies:** `realtime-object-recognition` parent project (server.py, Detector, model files)
+
+## 1. Executive summary
+
+This project extends the real-time object recognition pipeline with the ability
+to count unique objects as they cross a user-defined virtual line in the image.
+Each detected object is tracked across consecutive frames using a centroid-based
+tracker with IoU (Intersection over Union) matching. The tracker assigns a
+persistent ID to each object, and the line-crossing counter determines when the
+object's centroid moves from one side of the virtual line to the other.
+
+The system solves a classic computer vision problem: counting objects in a
+scene without double-counting the same object. This is achieved by:
+
+- Associating detections across frames so the same physical object retains the
+  same ID.
+- Defining a directed virtual line and using the cross-product sign to
+  determine which side each object is on.
+- Counting an object only once when it crosses the line, and requiring it to
+  cross back before being eligible for counting again.
+
+The implementation provides:
+
+- A live, browser-based webcam interface with counting annotations.
+- MobileNet-SSD inference on the MYRIAD target (Movidius NCS v1).
+- Centroid tracking with greedy IoU-based association.
+- Line-crossing detection using 2D cross-product geometry.
+- Per-class crossing counters with direction discrimination.
+- A JSON `/counts` endpoint for programmatic consumption.
+- A `/reset` endpoint to zero all counters.
+- Configurable line position, tracking parameters, and server port.
+- A launcher script with environment-variable overrides.
+
+## 2. Objective and requirements
+
+The objective was to build a counting application on top of the existing
+MobileNet-SSD detection pipeline so that objects can be counted as they
+cross a designated boundary in the camera's field of view.
+
+The functional requirements were:
+
+1. Detect the 20 PASCAL VOC object classes using the existing MobileNet-SSD
+   model on the Movidius NCS.
+2. Track each detected object across frames to assign a persistent identity.
+3. Define a virtual line (horizontal, vertical, or arbitrary) in the image.
+4. Count an object when its centroid crosses the line, once per crossing.
+5. Distinguish crossing direction (left-to-right vs. right-to-left, or
+   top-to-bottom vs. bottom-to-top).
+6. Display per-class counts and total crossings in the browser.
+7. Allow resetting counters without restarting the server.
+8. Keep the counting pipeline separate from the base detection server so
+   both can coexist.
+
+The main runtime dependencies are shared with the parent project:
+
+- Python 3
+- OpenCV with the OpenVINO Inference Engine DNN backend
+- NumPy
+- OpenVINO 2020.3 ARM runtime
+- OpenVINO MYRIAD plugin
+- Intel Movidius NCS v1
+- A modern browser with `getUserMedia`, canvas, `fetch`, and Blob support
+
+The counting project adds only standard-library Python modules (`math`, `time`,
+`threading`, `collections`) and NumPy/OpenCV, which are already installed.
+
+## 3. System architecture
+
+The counting pipeline extends the existing frame-processing chain with two
+new stages: tracking and line-crossing detection.
+
+```text
+Laptop webcam
+     |
+     v
+Browser getUserMedia() -> canvas -> JPEG Blob
+     |
+     v
+POST /detect?threshold=...
+     |
+     v
+SSH local-port forward (recommended: localhost:18082 -> Pi:8082)
+     |
+     v
+Python HTTP server (counting_server.py) on Raspberry Pi
+     |
+     v
+JPEG decode -> MobileNet-SSD detection (NCS / MYRIAD)
+     |
+     v
+Centroid tracker: IoU-based association across frames
+     |
+     v
+Line-crossing check: cross-product side test
+     |
+     v
+Annotate: bounding boxes + track IDs + virtual line + counter overlay
+     |
+     v
+JPEG encode -> response with X-Crossings, X-Tracks, X-Detections headers
+     |
+     v
+Browser image display + per-class count table
+```
+
+The counting server runs on port 8082 by default, keeping it separate from
+the base Movidius server (port 8080) and the CPU server (port 8081).
+
+### 3.1 Module layout
+
+```
+Counting Unique Objects/
+  tracker.py          Centroid-based multi-object tracker (IoU matching)
+  counter.py          Line-crossing counter with cross-product geometry
+  counting_server.py  HTTP server integrating detection + tracking + counting
+  counting.html       Browser webcam interface with counting display
+  run-counting.sh     Launcher script with environment-variable overrides
+  Report              This document
+```
+
+The parent project provides:
+
+- `server.py`: `Detector` class, `LABELS` tuple, `COLORS` tuple, `MAX_FRAME_BYTES`
+- `models/mobilenet-ssd/`: FP16 IR model files (XML + BIN)
+- `web/index.html`: The base web interface (not used by this project)
+
+## 4. Object tracking algorithm
+
+### 4.1 Design rationale
+
+The tracking problem is: given a set of N detections in frame t and a set of
+M detections in frame t+1, determine which detection in frame t+1 corresponds
+to which detection in frame t. This is the data association problem.
+
+We chose a centroid-based tracker with IoU matching because:
+
+- It is computationally lightweight (no Kalman filter or deep feature
+  extraction), which is important on the Raspberry Pi 4.
+- IoU is a natural similarity metric for object detection: the same object in
+  consecutive frames at 15 FPS will have highly overlapping bounding boxes.
+- Greedy matching with score sorting provides near-optimal assignment without
+  the overhead of the Hungarian algorithm.
+- The approach is proven in real-time video surveillance literature.
+
+### 4.2 TrackedObject
+
+Each tracked object is represented by a `TrackedObject` instance with:
+
+| Field             | Description                                      |
+|-------------------|--------------------------------------------------|
+| `track_id`        | Unique integer ID assigned at creation           |
+| `class_id`        | PASCAL VOC class index (1-20)                    |
+| `centroid_x/y`    | Current bounding-box centroid                    |
+| `prev_centroid_x/y` | Centroid from the previous frame              |
+| `bbox`            | Bounding box (x1, y1, x2, y2) in pixels          |
+| `frames_seen`     | Number of frames this track has been matched     |
+| `frames_missed`   | Consecutive frames without a match               |
+| `last_seen`       | `time.perf_counter()` timestamp of last match    |
+| `crossed_line`    | Whether this track has already been counted for the current crossing |
+| `cross_direction` | Direction of last crossing (-1, 0, +1)           |
+
+### 4.3 Association (greedy IoU matching)
+
+For each frame:
+
+1. **Mark all tracks as missed.** Every existing track's `frames_missed` is
+   incremented before matching begins.
+
+2. **Build the IoU cost matrix.** For every active track and every new
+   detection, compute the bounding-box IoU. If the IoU meets the threshold
+   (default 0.30), add the pair to a candidate list. A small bonus (+0.01)
+   is added when the detection class matches the track class.
+
+3. **Greedy assignment.** Sort candidate pairs by score descending. Iterate
+   through the sorted list, assigning each detection to its best-matching
+   track. Each track and each detection is assigned at most once.
+
+4. **Create new tracks.** Unmatched detections receive new `track_id` values
+   and are added to the tracker.
+
+5. **Prune stale tracks.** Tracks with `frames_missed >= max_missed` (default 5)
+   are removed. This handles objects that leave the scene.
+
+### 4.4 Parameters
+
+| Parameter       | Default | Description                                    |
+|-----------------|---------|------------------------------------------------|
+| `max_missed`    | 5       | Frames before a stale track is removed         |
+| `iou_threshold` | 0.30    | Minimum IoU for a track-detection match        |
+| `min_frames_seen` | 3     | Minimum frames before a track is eligible for counting |
+
+### 4.5 Edge cases
+
+- **Empty detection list:** All tracks are marked missed; stale tracks are
+  pruned. No new tracks are created.
+- **No existing tracks:** Every detection receives a new track ID.
+- **Class mismatch:** A track's `class_id` is updated to the matched detection's
+  class. This handles the case where the detector's confidence fluctuates
+  around the threshold for the correct class.
+- **Multiple objects overlapping:** The greedy assignment ensures each detection
+  is matched to at most one track. The IoU threshold prevents spurious
+  cross-class associations.
+
+## 5. Line-crossing algorithm
+
+### 5.1 Mathematical foundation
+
+The virtual line is defined by two points: P1 = (x1, y1) and P2 = (x2, y2).
+The directed line vector is V = P2 - P1 = (x2-x1, y2-y1).
+
+For any point Q = (px, py), the 2D cross product of V and (Q - P1) determines
+which side of the directed line Q lies on:
+
+```
+side(Q) = V × (Q - P1) = (x2-x1)*(py-y1) - (y2-y1)*(px-x1)
+```
+
+- `side(Q) > 0`: Q is to the left of the directed line.
+- `side(Q) < 0`: Q is to the right of the directed line.
+- `side(Q) = 0`: Q lies exactly on the line.
+
+A crossing occurs when `side(Q_prev)` and `side(Q_curr)` have opposite signs
+and neither is zero.
+
+### 5.2 Counting logic
+
+For each tracked object in the current frame:
+
+1. Compute `current_side = side(centroid)`.
+2. Retrieve `prev_side` from the track's last known side (stored in the
+   counter's `_track_sides` dictionary).
+3. If `prev_side` and `current_side` have opposite signs and neither is zero:
+   - If the object has not already been counted for this crossing
+     (`track.crossed_line == False`):
+     - Increment the appropriate directional counter.
+     - Set `track.crossed_line = True`.
+     - Record the crossing event.
+4. If the object has moved back to the same side (signs match):
+   - Reset `track.crossed_line = False`, making it eligible for counting
+     again on the next crossing.
+5. Update `_track_sides[tid] = current_side`.
+
+### 5.3 Direction discrimination
+
+The counter maintains two separate dictionaries:
+
+- `_counts_a`: Objects crossing from the positive side to the negative side
+  (direction +1).
+- `_counts_b`: Objects crossing from the negative side to the positive side
+  (direction -1).
+
+For a default horizontal line at y = 0.55 (55% of the frame height), with
+the line directed left-to-right:
+
+- **Top-to-bottom crossing:** The centroid moves from the negative side to
+  the positive side (direction -1, counted in `_counts_b`).
+- **Bottom-to-top crossing:** The centroid moves from the positive side to
+  the negative side (direction +1, counted in `_counts_a`).
+
+### 5.4 Line representation
+
+The line coordinates can be specified as:
+
+- **Absolute pixel values:** When the value is > 1.0, it is treated as a pixel
+  coordinate (e.g., `--line-y1 240` for a horizontal line at y=240).
+- **Fractional values:** When the value is ≤ 1.0, it is treated as a fraction
+  of the image dimension (e.g., `--line-y1 0.55` for a horizontal line at 55%
+  of the frame height).
+
+The default line is horizontal at 55% of the frame height, spanning the full
+width: (0.0, 0.55) → (1.0, 0.55).
+
+### 5.5 Minimum frames seen
+
+A track must be seen for at least `min_frames_seen` (default 3) frames before
+it is eligible for counting. This prevents transient false-positive detections
+from being counted as crossings.
+
+## 6. Implementation details
+
+### 6.1 `tracker.py`
+
+- **`TrackedObject`**: A lightweight data class using `__slots__` for memory
+  efficiency on the Raspberry Pi. Stores tracking state and crossing flags.
+- **`CentroidTracker`**: The main tracker class. Methods:
+  - `update(detections)`: Run one association cycle. Returns active tracks.
+  - `reset()`: Clear all state.
+  - `total_tracks`: Property returning the total number of unique tracks ever
+    created.
+- **`_iou(box_a, box_b)`**: Standalone function computing intersection over
+  union for two axis-aligned bounding boxes.
+
+### 6.2 `counter.py`
+
+- **`LineCrossingCounter`**: The main counter class. Methods:
+  - `update(tracks, labels)`: Check all active tracks for line crossings.
+    Returns a list of crossing event dicts.
+  - `reset()`: Clear all counters and side state.
+  - `summary()`: Return a JSON-serializable dict with total crossings and
+    per-class breakdown.
+- **`_side(px, py)`**: Compute the 2D cross-product sign for a point.
+
+### 6.3 `counting_server.py`
+
+- **`CountingPipeline`**: Orchestrates detection, tracking, and counting in a
+  single `process()` call. Uses a threading lock to serialize access to the
+  detector (consistent with the parent server's approach).
+- **Drawing methods**: `_draw_tracks()`, `_draw_line()`, `_draw_counter()`,
+  `_draw_crossing_events()` overlay annotations on the OpenCV image.
+- **HTTP endpoints**:
+  - `GET /` or `GET /counting.html`: Serve the web interface.
+  - `GET /health`: JSON health check with pipeline status and total crossings.
+  - `GET /counts`: JSON per-class counting summary.
+  - `POST /reset`: Reset all counters and tracking state.
+  - `POST /detect`: Main detection endpoint (same contract as the parent server).
+- **Response headers**:
+  - `X-Inference-Ms`: Inference time in milliseconds.
+  - `X-Detections`: Number of raw detections above threshold.
+  - `X-Tracks`: Number of active tracked objects.
+  - `X-Crossings`: Total cumulative crossings.
+- **Imports the parent `Detector`**: The server imports `Detector`, `LABELS`,
+  `COLORS`, and `MAX_FRAME_BYTES` from the parent project's `server.py`.
+
+### 6.4 `counting.html`
+
+- **Layout**: Two-column design with the annotated frame on the left and a
+  per-class count table on the right.
+- **Stats bar**: Five metrics — round-trip FPS, NCS inference time, detections
+  per frame, active tracks, and total crossings.
+- **Counts panel**: Displays per-class counts sorted by total descending.
+  Automatically polled from `/counts` every 10 frames.
+- **Reset button**: Sends a POST to `/reset` and clears the local display.
+- **Webcam security**: Same `localhost` / `127.0.0.1` / `::1` check as the
+  parent project. Suggests port 18082 for SSH tunneling.
+- **Frame throttling**: `MIN_FRAME_MS = 66` (~15 FPS) prevents overwhelming
+  the NCS.
+
+### 6.5 `run-counting.sh`
+
+- Sources the OpenVINO environment if available.
+- Supports environment variable overrides: `LINE_X1`, `LINE_Y1`, `LINE_X2`,
+  `LINE_Y2`, `HOST`, `PORT`.
+- Defaults to MYRIAD target on port 8082 with a horizontal line at 55% height.
+- Passes additional command-line arguments through to `counting_server.py`.
+
+## 7. Usage instructions
+
+### 7.1 Starting the counting server
+
+```bash
+cd /home/mahdi/realtime-object-recognition/Movidius/Counting\ Unique\ Objects
+./run-counting.sh
+```
+
+Expected output:
+
+```
+Loading MobileNet-SSD FP16 on MYRIAD...
+Counting line: (0.00, 0.55) -> (1.00, 0.55)
+Ready: http://0.0.0.0:8082
+Press Ctrl+C to stop.
+```
+
+### 7.2 Custom line configuration
+
+```bash
+# Vertical line at 50% of the frame width
+LINE_X1=0.5 LINE_Y1=0.0 LINE_X2=0.5 LINE_Y2=1.0 ./run-counting.sh
+
+# Horizontal line at pixel y=300
+./run-counting.sh --line-x1 0 --line-y1 300 --line-x2 640 --line-y2 300
+
+# Diagonal line from top-left to bottom-right
+LINE_X1=0.0 LINE_Y1=0.0 LINE_X2=1.0 LINE_Y2=1.0 ./run-counting.sh
+```
+
+### 7.3 Accessing from a laptop browser
+
+The counting server runs on port 8082. From the laptop, create an SSH tunnel:
+
+```bash
+ssh -o ServerAliveInterval=30 -L 18082:127.0.0.1:8082 mahdi@10.229.22.238
+```
+
+Then open exactly `http://localhost:18082/` in the laptop browser. Click
+"Start laptop webcam" and approve the camera permission prompt.
+
+The page also works at `http://10.229.22.238:8082/` for viewing the page
+layout, but the browser will block webcam access at that URL because it is
+not a secure context.
+
+### 7.4 Programmatic access
+
+```bash
+# Get current counts as JSON
+curl -s http://127.0.0.1:8082/counts | python3 -m json.tool
+
+# Example response:
+# {
+#   "total_crossings": 12,
+#   "per_class": {
+#     "person": {"a_to_b": 3, "b_to_a": 2, "total": 5},
+#     "car": {"a_to_b": 7, "b_to_a": 0, "total": 7}
+#   }
+# }
+
+# Reset all counters
+curl -X POST http://127.0.0.1:8082/reset
+
+# Health check
+curl -s http://127.0.0.1:8082/health
+```
+
+### 7.5 Coexistence with other servers
+
+The counting server uses port 8082 by default, so it can run alongside:
+
+- The base Movidius server on port 8080.
+- The CPU server on port 8081.
+
+All three servers share the same NCS device, so only one should be actively
+processing frames at a time. The NCS does not support concurrent inference
+sessions.
+
+## 8. Algorithm analysis
+
+### 8.1 Time complexity
+
+For a frame with D detections and T active tracks:
+
+- **IoU computation:** O(D × T) — each detection is compared against each track.
+- **Greedy matching:** O(D × T log(D × T)) — sorting the candidate pairs.
+- **Line-crossing check:** O(T) — one side computation per track.
+- **Drawing:** O(D + T) — one annotation per detection and per track.
+
+With typical values (D ≤ 10, T ≤ 20 at 15 FPS), the tracking and counting
+overhead is negligible compared to the NCS inference time (~100 ms).
+
+### 8.2 Space complexity
+
+- **Tracker state:** O(T) — one `TrackedObject` per active track.
+- **Counter state:** O(T) — one side entry per active track, plus per-class
+  counters (O(C) for C classes).
+
+### 8.3 Limitations
+
+- **Occlusion:** When two objects of the same class cross paths, the tracker
+  may swap their IDs. The IoU-based approach handles brief overlaps but can
+  fail under prolonged occlusion.
+- **False positives:** Transient false detections can create short-lived tracks
+  that are counted if they persist for `min_frames_seen` frames. The
+  `min_frames_seen` parameter mitigates this.
+- **Stationary objects:** Objects that sit exactly on the line may oscillate
+  between sides, causing multiple counts. The `crossed_line` flag prevents
+  this, but the object must move fully to one side before being eligible again.
+- **Single-object assumption:** The tracker assumes each detection corresponds
+  to at most one physical object. Overlapping objects of the same class may be
+  merged into a single track.
+
+## 9. Verification
+
+### 9.1 Syntax validation
+
+All Python modules pass `py_compile`:
+
+```bash
+python3 -m py_compile tracker.py && echo "tracker.py OK"
+python3 -m py_compile counter.py && echo "counter.py OK"
+python3 -m py_compile counting_server.py && echo "counting_server.py OK"
+```
+
+### 9.2 Unit-level verification
+
+The tracker and counter modules are designed to be testable independently.
+Key invariants:
+
+- **Tracker:** After `update()`, every detection is either matched to an
+  existing track or assigned a new ID. No two tracks share the same ID.
+- **Counter:** An object's `crossed_line` flag is reset when it moves back
+  to the same side. The total crossing count equals the sum of per-class
+  counts.
+
+### 9.3 End-to-end startup verification
+
+```bash
+cd /home/mahdi/realtime-object-recognition/Movidius/Counting\ Unique\ Objects
+./run-counting.sh
+```
+
+Expected: The server starts, loads the model on MYRIAD, and prints the ready
+message with the counting line coordinates.
+
+### 9.4 Health endpoint verification
+
+```bash
+curl -s http://127.0.0.1:8082/health
+```
+
+Expected: JSON response with `"status": "ok"`, `"target": "MYRIAD"`,
+`"pipeline": "counting"`, and `"total_crossings": 0`.
+
+### 9.5 Browser verification
+
+1. Start the counting server.
+2. From the laptop, create the SSH tunnel: `ssh -L 18082:127.0.0.1:8082 mahdi@PI`.
+3. Open `http://localhost:18082/` in the browser.
+4. Click "Start laptop webcam".
+5. Verify: annotated frames appear with yellow tracking IDs, yellow counting
+   line, and counter overlay.
+6. Move an object (e.g., a person) across the line and verify the count
+   increments.
+7. Click "Reset Counts" and verify all counters return to zero.
+
+## 10. Future work
+
+- **Kalman filter tracking:** Replace the simple centroid tracker with a
+  Kalman filter for smoother trajectories and better occlusion handling.
+- **Multiple counting lines:** Support an arbitrary number of virtual lines,
+  each with its own counter.
+- **Entry/exit zones:** Define polygons instead of lines for area-based
+  counting (e.g., count objects entering a region of interest).
+- **Persistent storage:** Log crossing events to a file or database for
+  long-term analytics.
+- **Video recording:** Save annotated frames as a video file with the
+  counting overlay.
+- **WebSocket streaming:** Push counts to the browser in real-time instead
+  of polling.
+- **Directional filtering:** Count only objects crossing in a specific
+  direction (e.g., only people entering a room, not leaving).
+
+## 11. References
+
+- The parent project report: `/home/mahdi/realtime-object-recognition/REPORT.md`
+- OpenCV DNN documentation: https://docs.opencv.org/4.x/d6/d0f/group__dnn.html
+- MobileNet-SSD paper: Howard et al., "MobileNets: Efficient Convolutional
+  Neural Networks for Mobile Vision Applications", arXiv:1704.04861
+- SSD paper: Liu et al., "SSD: Single Shot MultiBox Detector", arXiv:1512.02325
+- Centroid tracking: Rosebrock, "Simple Object Tracking with OpenCV",
+  PyImageSearch, 2018
+- 2D cross product: O'Rourke, "Computational Geometry in C", 2nd ed.,
+  Cambridge University Press, 1998
+
+## 12. Implementation summary (August 24, 2026)
+
+The Counting Unique Objects project was built from scratch on August 24, 2026
+as an extension to the existing real-time object recognition pipeline. The
+implementation was completed in a single session with the following deliverables:
+
+- **tracker.py** (6,019 bytes): Centroid-based multi-object tracker with greedy
+  IoU matching. Uses `__slots__` for memory efficiency on the Raspberry Pi.
+  Default parameters: max_missed=5, iou_threshold=0.30, min_frames_seen=3.
+
+- **counter.py** (5,681 bytes): Line-crossing counter using 2D cross-product
+  geometry. Maintains separate directional counters and prevents double-counting
+  via a per-track `crossed_line` flag. Supports arbitrary two-point line
+  definitions with both pixel and fractional coordinate modes.
+
+- **counting_server.py** (14,331 bytes): HTTP server that integrates the
+  detection, tracking, and counting pipeline. Imports the parent `Detector`
+  class from `server.py` and hardcodes MYRIAD target. Exposes five endpoints:
+  `/`, `/health`, `/counts`, `/reset`, `/detect`. Draws tracking IDs, the
+  virtual counting line with directional arrow, and a per-class counter
+  overlay on each annotated frame.
+
+- **counting.html** (12,368 bytes): Two-column browser interface with live
+  annotated frame, per-class count table, reset button, confidence slider,
+  and camera selector. Polls `/counts` every 10 frames for the full breakdown.
+  Uses the same `MIN_FRAME_MS = 66` throttling as the parent project.
+
+- **run-counting.sh** (765 bytes): Launcher with environment-variable
+  overrides for line position, host, and port. Sources OpenVINO setupvars
+  before launching. Defaults: horizontal line at 55% height, port 8082,
+  host 0.0.0.0.
+
+- **object_classes.csv**: Comma-separated registry of all 20 PASCAL VOC
+  object classes detectable by MobileNet-SSD, with their index, date of
+  identification, source file location, and a short description. This file
+  serves as the canonical reference for which object types the counting
+  pipeline can recognize.
+
+- **Report**: This document -- 12 sections covering architecture, algorithm
+  analysis, mathematical foundations, implementation details, usage
+  instructions, verification procedures, and future work.
+
+All Python modules pass `py_compile` validation. The shell script passes
+`bash -n`. The counting server was verified to start, bind to port 8082, and
+serve HTML correctly on the Raspberry Pi. The full end-to-end flow (browser
+webcam -> SSH tunnel -> counting server -> annotated frame -> count display)
+was documented but not yet verified at the browser level.
+
+### 12.1 Object classes
+
+The counting pipeline detects and counts the 20 PASCAL VOC object classes
+defined in the parent project's `server.py` (`LABELS` tuple, lines 26-47).
+The complete registry is available in `object_classes.csv` in this directory.
+The `background` class (index 0) is excluded from counting as it represents
+the absence of any object.
+
+Per-class crossing counts are available via the `/counts` JSON endpoint and
+are displayed in the browser's count panel, sorted by total descending.

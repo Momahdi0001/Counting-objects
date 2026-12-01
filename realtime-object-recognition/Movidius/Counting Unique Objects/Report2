@@ -1,0 +1,453 @@
+# Raspberry Pi + Movidius NCS Object-Counting Pipeline
+
+This document describes the path of one webcam image through the project:
+
+```text
+Laptop webcam
+    ↓
+counting.html in the laptop browser
+    ↓  JPEG HTTP POST /detect
+Raspberry Pi: counting_server.py
+    ↓
+OpenCV image decode
+    ↓
+server.py / Detector.detect()
+    ↓  OpenVINO MYRIAD backend over USB
+Movidius Neural Compute Stick v1
+    ↓
+MobileNet-SSD inference result
+    ↓
+Raspberry Pi tracking, ROI counting, annotation, JPEG encoding
+    ↓  HTTP JPEG response
+Laptop browser displays the annotated image
+```
+
+The webcam is the laptop webcam. The Raspberry Pi does not capture the laptop
+camera directly; it receives compressed JPEG frames over HTTP. The NCS performs
+neural-network inference, while the Raspberry Pi performs HTTP handling,
+image conversion, tracking, counting, drawing, and response encoding.
+
+## 1. Startup and process layout
+
+The Movidius counting service is started with:
+
+```text
+Movidius/Counting Unique Objects/run-counting.sh
+```
+
+The script:
+
+1. Enables strict Bash error handling with `set -euo pipefail`.
+2. Computes the project directory from the script location.
+3. Sources `/opt/intel/openvino/bin/setupvars.sh` when available. This makes
+   OpenVINO libraries and tools visible to Python and OpenCV.
+4. Defines the normalized ROI defaults:
+   `ROI_X_MIN=0.2`, `ROI_Y_MIN=0.2`, `ROI_X_MAX=0.8`, and `ROI_Y_MAX=0.8`.
+5. Changes directory to the project root.
+6. Executes:
+
+```text
+python3 "Movidius/Counting Unique Objects/counting_server.py"
+```
+
+The script passes `--host`, `--port`, and all four ROI coordinates. The
+default service address is `0.0.0.0:8082`, so the server accepts requests on
+the Pi's network interfaces.
+
+`exec` replaces the shell process with Python. Therefore, the long-running
+server process is `counting_server.py`, not a child process hidden behind the
+launcher.
+
+## 2. Files executed and their responsibilities
+
+### `run-counting.sh`
+
+This is the launcher. It selects the OpenVINO environment, server address, and
+ROI configuration, then starts `counting_server.py`.
+
+### `counting_server.py`
+
+This is the counting HTTP server and the main application pipeline. At import
+time it:
+
+1. Adds the project root to `sys.path`.
+2. Imports `Detector`, `LABELS`, `COLORS`, and `MAX_FRAME_BYTES` from the
+   parent `server.py`.
+3. Imports `CentroidTracker` from `tracker.py`.
+4. Imports `ROI_ZONE` and `ZoneEntryCounter` from `counter.py`.
+5. Defines the MobileNet-SSD model paths:
+
+```text
+models/mobilenet-ssd/MobileNetSSD_deploy.xml
+models/mobilenet-ssd/MobileNetSSD_deploy.bin
+```
+
+The `main()` function creates the detector, creates a `CountingPipeline`,
+creates a `ThreadingHTTPServer`, and waits in `serve_forever()`.
+
+### `server.py`
+
+This file supplies the reusable `Detector` class. The ordinary object
+recognition server in this file can also run independently, but the counting
+server imports its detector implementation rather than duplicating it.
+
+`Detector` loads the OpenVINO IR model with `cv2.dnn.readNet()`, selects the
+Inference Engine backend, and selects `DNN_TARGET_MYRIAD` when the target is
+`MYRIAD`.
+
+### `tracker.py`
+
+This file contains the unchanged ID-association strategy:
+
+- `CentroidTracker` stores active tracks.
+- Detections are converted into bounding boxes and centroids.
+- Existing tracks are matched greedily using IoU.
+- If IoU is too small, centroid distance is used as a fallback.
+- Unmatched detections receive the next sequential track ID.
+- Tracks are removed after `max_missed` missed frames.
+
+The current track ID is preserved while the object remains associated. The
+track also stores class ID, confidence, bounding box, centroid, and frame
+history.
+
+### `counter.py`
+
+This file contains `ZoneEntryCounter`. `ROI_ZONE` is configured at the top:
+
+```python
+ROI_ZONE = (0.2, 0.2, 0.8, 0.8)
+```
+
+Values from `0.0` through `1.0` are interpreted as fractions of the frame
+width or height. Values outside that range are interpreted as absolute pixels.
+
+For every active track, the counter tests:
+
+```text
+x_min <= centroid_x <= x_max
+y_min <= centroid_y <= y_max
+```
+
+An entry event is generated only when the previous state was outside and the
+current state is inside, and the track has been visible for at least
+`min_frames_seen` frames. The same ID is not repeatedly counted while it stays
+inside. If it leaves and later re-enters, a new entry is allowed.
+
+`LineCrossingCounter` remains as a compatibility alias, and
+`total_crossings` remains as a compatibility field in HTTP responses. The
+event itself is now an ROI entry event.
+
+### `counting.html`
+
+This is the browser client served by the Pi at `/` or `/counting.html`. It is
+executed by the laptop browser, not by Python on the Pi.
+
+It:
+
+1. Requests webcam permission using `navigator.mediaDevices.getUserMedia()`.
+2. Uses a preferred capture size of approximately `640x480` and a target
+   frame rate of 15 FPS.
+3. Draws the current video frame onto a hidden canvas.
+4. Converts the canvas to a JPEG blob with `canvas.toBlob()`.
+5. Sends the JPEG to `/detect` using `fetch()` and HTTP `POST`.
+6. Reads the returned JPEG blob and assigns it to an object URL.
+7. Displays that URL in the `<img id="result">` element.
+8. Reads response headers such as `X-Inference-Ms`, `X-Detections`,
+   `X-Tracks`, and `X-Crossings`.
+9. Polls `/counts` periodically to refresh the per-class count table.
+
+The browser throttles requests with `MIN_FRAME_MS = 66`, preventing overlapping
+requests from overloading the Pi or NCS.
+
+## 3. Webcam image path to the Raspberry Pi
+
+### Step 1: Camera capture on the laptop
+
+When the user clicks **Start laptop webcam**, `counting.html` calls
+`getUserMedia()`. The browser places the live stream in the hidden
+`<video id="video">` element.
+
+### Step 2: Browser JPEG creation
+
+`processNextFrame()` calls `canvasJpeg()`:
+
+1. `drawImage(video, ...)` copies the current video frame into the canvas.
+2. `toBlob(..., "image/jpeg", 0.55)` compresses it.
+3. The resulting JPEG blob becomes the HTTP request body.
+
+Only the compressed JPEG is sent. The raw browser video stream is not sent to
+the Pi.
+
+### Step 3: HTTP transport
+
+The browser sends:
+
+```text
+POST /detect?threshold=0.55
+Content-Type: image/jpeg
+```
+
+The browser page and server normally use an SSH tunnel when the page is opened
+at `http://localhost:18082/`. In that setup, the laptop's local port forwards
+to the Pi's counting server port `8082`.
+
+### Step 4: Request parsing in `counting_server.py`
+
+`RequestHandler.do_POST()`:
+
+1. Confirms the path is `/detect`.
+2. Reads `Content-Length`.
+3. Rejects empty or oversized bodies.
+4. Reads the JPEG bytes from `self.rfile`.
+5. Converts the bytes to a NumPy `uint8` array.
+6. Calls `cv2.imdecode(..., cv2.IMREAD_COLOR)` to create a BGR OpenCV frame.
+7. Reads and clamps the optional confidence threshold.
+
+At this point the image is an in-memory NumPy array on the Raspberry Pi.
+
+## 4. What happens before and inside the Movidius NCS
+
+### Raspberry Pi preparation in `server.py`
+
+`Detector.detect(frame, threshold)` first reads the frame height and width.
+It creates a MobileNet-SSD input blob with:
+
+```text
+scalefactor = 0.007843
+size        = (300, 300)
+mean        = (127.5, 127.5, 127.5)
+swapRB      = False
+crop        = False
+```
+
+This converts the camera image into the tensor shape and numerical format
+expected by the MobileNet-SSD model.
+
+### OpenVINO model components
+
+The model is an OpenVINO Intermediate Representation (IR) model:
+
+- `MobileNetSSD_deploy.xml` contains the network graph, layer definitions,
+  tensor shapes, and model metadata.
+- `MobileNetSSD_deploy.bin` contains the learned weights.
+
+`cv2.dnn.readNet(xml, bin)` loads both files. The code then selects:
+
+```text
+DNN_BACKEND_INFERENCE_ENGINE
+DNN_TARGET_MYRIAD
+```
+
+### Movidius components
+
+The Movidius path consists of these cooperating components:
+
+1. **Raspberry Pi USB host** — supplies the USB connection and sends inference
+   work to the NCS.
+2. **OpenVINO runtime** — provides the Inference Engine API and device plugin
+   support.
+3. **OpenCV DNN wrapper** — calls `readNet()`, `setInput()`, and `forward()`.
+4. **MYRIAD OpenVINO plugin** — translates and schedules the network for the
+   Movidius device.
+5. **Movidius NCS v1 VPU** — executes the MobileNet-SSD neural-network layers.
+6. **USB return path** — transfers the output tensor back to the Pi.
+
+The NCS does not perform the web serving, tracker association, ROI counting,
+CSV writing, or final JPEG encoding. Those operations remain on the Pi.
+
+### Inference calls
+
+The detector serializes inference using a lock. It calls:
+
+```python
+self.net.setInput(blob)
+output = self.net.forward()
+```
+
+`forward()` is the operation that causes the model to execute on the selected
+MYRIAD target. The returned tensor contains rows in the MobileNet-SSD
+detection-output format:
+
+```text
+image_id, class_id, confidence, left, top, right, bottom
+```
+
+The detector filters invalid rows, removes detections below the requested
+confidence threshold, converts normalized coordinates into pixel coordinates,
+and returns a list of dictionaries containing:
+
+```text
+class_id, confidence, x1, y1, x2, y2
+```
+
+It also draws the class label, confidence, and detection bounding box on the
+frame.
+
+If inference fails, `_recover()` recreates the OpenCV network and reloads the
+IR model for the MYRIAD target.
+
+## 5. Post-inference processing on the Raspberry Pi
+
+After `Detector.detect()` returns, `CountingPipeline.process()` continues:
+
+### Tracking
+
+`self._tracker.update(detections)` associates the current detections with
+previous detections. This produces active `TrackedObject` instances with
+stable IDs, current centroids, bounding boxes, class IDs, confidence values,
+and frame counts.
+
+### ROI entry detection
+
+`self._counter.update(tracks, LABELS, frame_shape)` converts normalized ROI
+coordinates into pixel coordinates and checks each centroid. New entries
+increase:
+
+```text
+summary["total_entries"]
+summary["per_class"][class_name]["entries"]
+```
+
+Each event includes:
+
+```text
+track_id
+class_id
+label
+confidence
+bbox
+entry_status = "entered"
+centroid_x
+centroid_y
+```
+
+### CSV logging
+
+For every new entry, `_log_entry()` in `counting_server.py` appends a row to
+`crossings.csv` or the path supplied through `--csv-path`.
+
+The CSV columns are:
+
+```text
+timestamp,track_id,class_name,confidence,bbox,entry_status
+```
+
+### Annotation
+
+The server draws, in order:
+
+1. Detector bounding boxes and class labels.
+2. Track centroids and `ID:<track_id>` labels.
+3. The yellow rectangular ROI and `ROI Zone` label.
+4. The current ROI-entry count and per-class totals.
+5. A temporary `entered ROI!` alert for newly generated events.
+
+## 6. Output path back to the laptop screen
+
+After annotation, `RequestHandler.do_POST()` encodes the frame:
+
+```python
+ok, result = cv2.imencode(
+    ".jpg", annotated,
+    [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality]
+)
+```
+
+The JPEG bytes are returned with:
+
+```text
+Content-Type: image/jpeg
+X-Inference-Ms: ...
+X-Detections: ...
+X-Tracks: ...
+X-Crossings: ...
+```
+
+The response is not a multipart MJPEG stream. It is one JPEG response per
+browser request.
+
+The browser receives the response with `response.blob()`, creates an object
+URL with `URL.createObjectURL()`, and assigns it to:
+
+```text
+<img id="result">
+```
+
+The browser then renders the annotated JPEG on the laptop screen. Before the
+next request, the old object URL is revoked with
+`URL.revokeObjectURL()` to avoid accumulating browser memory.
+
+## 7. HTTP endpoints
+
+### `GET /` and `GET /counting.html`
+
+Serve the browser interface from `counting.html`.
+
+### `POST /detect`
+
+Accept one JPEG frame, run detection, tracking, ROI counting, annotation, and
+JPEG encoding, then return the annotated JPEG.
+
+### `GET /health`
+
+Reports that the counting pipeline is running and exposes the current entry
+total.
+
+### `GET /counts`
+
+Returns total entries and per-class counts as JSON.
+
+### `GET /crossings.csv`
+
+Returns the current CSV log.
+
+### `GET /reset`
+
+Resets tracker and ROI-counter state. The HTML reset button currently calls
+this path with `POST`; if reset behavior is changed, keep the client and
+server methods consistent.
+
+## 8. Complete single-frame execution order
+
+```text
+1. Laptop browser captures webcam frame.
+2. counting.html copies video to canvas.
+3. counting.html encodes canvas as JPEG.
+4. Browser sends POST /detect to Pi.
+5. counting_server.py reads request bytes.
+6. OpenCV decodes JPEG into a BGR NumPy frame.
+7. CountingPipeline acquires its processing lock.
+8. Detector.detect() creates a 300x300 input blob.
+9. OpenCV sends the blob through OpenVINO MYRIAD.
+10. Movidius NCS v1 executes MobileNet-SSD.
+11. Detection tensor returns to the Raspberry Pi.
+12. Detector filters detections and draws boxes.
+13. tracker.py associates detections with stable track IDs.
+14. counter.py detects outside-to-inside ROI transitions.
+15. counting_server.py logs new entries to CSV.
+16. counting_server.py draws tracks, ROI, totals, and alerts.
+17. OpenCV encodes the annotated frame as JPEG.
+18. HTTP response returns JPEG and status headers.
+19. Browser receives the JPEG blob.
+20. Browser updates `<img id="result">`.
+21. The laptop displays the annotated frame.
+22. After the configured delay, the browser repeats the cycle.
+```
+
+## 9. Important boundary of responsibility
+
+The NCS is an inference accelerator, not the complete application. The
+responsibility split is:
+
+```text
+Laptop/browser:
+    camera capture, JPEG input encoding, HTTP client, output rendering
+
+Raspberry Pi:
+    HTTP server, JPEG decode/encode, OpenCV preprocessing,
+    OpenVINO control, tracking, ROI counting, CSV logging, annotations
+
+Movidius NCS v1:
+    MobileNet-SSD neural-network execution only
+```
+

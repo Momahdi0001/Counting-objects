@@ -1,0 +1,4 @@
+Track ID,Object Class,Class ID,Centroid X,Centroid Y,Crossing Date/Time,Direction,Description
+1,person,15,172.0,254.0,2026-08-25 08:47:01,A->B,Human individual standing or walking
+7,motorbike,14,473.0,273.5,2026-08-25 08:48:33,B->A,Motorized two-wheeled vehicle with handlebars
+2026-09-03T10:23:16,7,person,0.8491,"(276, 281, 586, 479)",entered

@@ -1,0 +1,21 @@
+Object Class,PASCAL VOC Index,Date Identified,Source File,Description
+aeroplane,1,2026-08-24,server.py:27,MobileNet-SSD — passenger aircraft detection
+bicycle,2,2026-08-24,server.py:28,MobileNet-SSD — two-wheeled pedal vehicle
+bird,3,2026-08-24,server.py:29,MobileNet-SSD — avian animal
+boat,4,2026-08-24,server.py:30,MobileNet-SSD — watercraft vessel
+bottle,5,2026-08-24,server.py:31,MobileNet-SSD — glass or plastic container
+bus,6,2026-08-24,server.py:32,MobileNet-SSD — large passenger road vehicle
+car,7,2026-08-24,server.py:33,MobileNet-SSD — automobile
+cat,8,2026-08-24,server.py:34,MobileNet-SSD — domestic feline
+chair,9,2026-08-24,server.py:35,MobileNet-SSD — seating furniture
+cow,10,2026-08-24,server.py:36,MobileNet-SSD — bovine livestock
+diningtable,11,2026-08-24,server.py:37,MobileNet-SSD — dining surface furniture
+dog,12,2026-08-24,server.py:38,MobileNet-SSD — domestic canine
+horse,13,2026-08-24,server.py:39,MobileNet-SSD — equine animal
+motorbike,14,2026-08-24,server.py:40,MobileNet-SSD — motorized two-wheeler
+person,15,2026-08-24,server.py:41,MobileNet-SSD — human individual
+pottedplant,16,2026-08-24,server.py:42,MobileNet-SSD — plant in container
+sheep,17,2026-08-24,server.py:43,MobileNet-SSD — ovine livestock
+sofa,18,2026-08-24,server.py:44,MobileNet-SSD — cushioned seating furniture
+train,19,2026-08-24,server.py:45,MobileNet-SSD — rail vehicle
+tvmonitor,20,2026-08-24,server.py:46,MobileNet-SSD — television display screen

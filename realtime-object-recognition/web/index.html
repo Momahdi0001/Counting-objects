@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Raspberry Pi NCS Object Recognition</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, sans-serif;
+      background: #10151c;
+      color: #e8edf2;
+    }
+    body { margin: 0; padding: 20px; }
+    main { max-width: 1050px; margin: auto; }
+    h1 { margin: 0 0 8px; font-size: clamp(1.4rem, 4vw, 2.2rem); }
+    p { color: #aebaca; }
+    .controls {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+      padding: 14px; margin: 16px 0; border: 1px solid #2a3543;
+      border-radius: 12px; background: #151d27;
+    }
+    button {
+      border: 0; border-radius: 8px; padding: 10px 16px;
+      font-weight: 700; cursor: pointer;
+    }
+    #start { background: #36c98f; color: #092419; }
+    #stop { background: #e05b67; color: white; }
+    button:disabled { opacity: .45; cursor: default; }
+    input { width: 150px; }
+    .stats {
+      display: grid; grid-template-columns: repeat(3, minmax(110px, 1fr));
+      gap: 8px; margin-bottom: 12px;
+    }
+    .stat {
+      background: #151d27; border: 1px solid #2a3543; border-radius: 10px;
+      padding: 10px;
+    }
+    .stat b { display: block; font-size: 1.25rem; color: #7de4bd; }
+    .stage {
+      position: relative; border: 1px solid #2a3543; background: #06090d;
+      border-radius: 12px; overflow: hidden; min-height: 240px;
+      display: grid; place-items: center;
+    }
+    video { display: none; }
+    #result { display: block; width: 100%; height: auto; }
+    #message { position: absolute; padding: 20px; text-align: center; color: #aebaca; }
+    .note { font-size: .9rem; }
+    code { background: #222c38; padding: 2px 5px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Raspberry Pi + Movidius NCS object recognition</h1>
+  <p>Your laptop browser captures the webcam. Each compressed frame is sent through the SSH tunnel to MobileNet-SSD on the Pi.</p>
+
+  <div class="controls">
+    <button id="start">Start laptop webcam</button>
+    <button id="stop" disabled>Stop</button>
+    <label>Confidence
+      <input id="threshold" type="range" min="0.25" max="0.90" step="0.05" value="0.55">
+      <span id="thresholdValue">55%</span>
+    </label>
+    <label>Camera
+      <select id="camera"><option value="">Default camera</option></select>
+    </label>
+  </div>
+
+  <div class="stats">
+    <div class="stat"><small>Round-trip rate</small><b id="fps">0.0 FPS</b></div>
+    <div class="stat"><small>NCS inference</small><b id="inference">— ms</b></div>
+    <div class="stat"><small>Objects</small><b id="objects">0</b></div>
+  </div>
+
+  <div class="stage">
+    <video id="video" autoplay muted playsinline></video>
+    <canvas id="canvas" hidden></canvas>
+    <img id="result" alt="Annotated webcam frame">
+    <div id="message">Click “Start laptop webcam” and allow camera access.</div>
+  </div>
+
+  <p class="note">Frames are processed sequentially, so stale frames do not queue up. For best latency, use 640×480 and keep this tab visible. Webcam access requires <code>localhost</code> or HTTPS.</p>
+</main>
+
+<script>
+  const startButton = document.querySelector("#start");
+  const stopButton = document.querySelector("#stop");
+  const video = document.querySelector("#video");
+  const canvas = document.querySelector("#canvas");
+  const result = document.querySelector("#result");
+  const message = document.querySelector("#message");
+  const threshold = document.querySelector("#threshold");
+  const thresholdValue = document.querySelector("#thresholdValue");
+  const cameraSelect = document.querySelector("#camera");
+  const fpsElement = document.querySelector("#fps");
+  const inferenceElement = document.querySelector("#inference");
+  const objectsElement = document.querySelector("#objects");
+  const localWebcamHost = ["localhost", "127.0.0.1", "::1"].includes(location.hostname);
+  const webcamContextAllowed = window.isSecureContext || localWebcamHost;
+  const suggestedLocalPort = location.port === "8081" ? "18081" : "18080";
+  const suggestedLocalUrl = `http://localhost:${suggestedLocalPort}/`;
+
+  let stream = null;
+  let running = false;
+  let resultUrl = null;
+  let smoothedFps = 0;
+  const MIN_FRAME_MS = 66;  // ~15 FPS max — prevents overwhelming the NCS
+
+  threshold.addEventListener("input", () => {
+    thresholdValue.textContent = `${Math.round(Number(threshold.value) * 100)}%`;
+  });
+
+  async function updateCameraList() {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const cameras = devices.filter(device => device.kind === "videoinput");
+    const selected = cameraSelect.value;
+    cameraSelect.innerHTML = "";
+    cameras.forEach((camera, index) => {
+      const option = document.createElement("option");
+      option.value = camera.deviceId;
+      option.textContent = camera.label || `Camera ${index + 1}`;
+      cameraSelect.appendChild(option);
+    });
+    if (cameras.some(camera => camera.deviceId === selected)) {
+      cameraSelect.value = selected;
+    }
+  }
+
+  function stop() {
+    running = false;
+    if (stream) {
+      stream.getTracks().forEach(track => track.stop());
+      stream = null;
+    }
+    startButton.disabled = false;
+    stopButton.disabled = true;
+    message.textContent = "Camera stopped.";
+    message.hidden = false;
+  }
+
+  async function start() {
+    stop();
+    if (!webcamContextAllowed) {
+      message.textContent =
+        `Camera access is blocked for ${location.origin}. Open `
+        + `${suggestedLocalUrl} through an SSH tunnel, or serve this page over HTTPS.`;
+      message.hidden = false;
+      return;
+    }
+    message.textContent = "Requesting laptop webcam access…";
+    const videoConstraints = {
+      width: { ideal: 640 },
+      height: { ideal: 480 },
+      frameRate: { ideal: 15, max: 30 }
+    };
+    if (cameraSelect.value) {
+      videoConstraints.deviceId = { exact: cameraSelect.value };
+    }
+
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: videoConstraints,
+        audio: false
+      });
+      video.srcObject = stream;
+      await video.play();
+      await updateCameraList();
+      canvas.width = video.videoWidth || 640;
+      canvas.height = video.videoHeight || 480;
+      running = true;
+      smoothedFps = 0;
+      startButton.disabled = true;
+      stopButton.disabled = false;
+      message.hidden = true;
+      processNextFrame();
+    } catch (error) {
+      message.textContent = `Camera error: ${error.message}`;
+      message.hidden = false;
+      startButton.disabled = false;
+    }
+  }
+
+  function canvasJpeg() {
+    const context = canvas.getContext("2d", { alpha: false });
+    context.drawImage(video, 0, 0, canvas.width, canvas.height);
+    return new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.55));
+  }
+
+  async function processNextFrame() {
+    if (!running) return;
+    const started = performance.now();
+    let elapsed = 0;
+    try {
+      const jpeg = await canvasJpeg();
+      if (!jpeg) throw new Error("Could not encode webcam frame");
+      const response = await fetch(`/detect?threshold=${threshold.value}`, {
+        method: "POST",
+        headers: { "Content-Type": "image/jpeg" },
+        body: jpeg,
+        cache: "no-store"
+      });
+      if (!response.ok) {
+        throw new Error(`${response.status} ${await response.text()}`);
+      }
+      const annotated = await response.blob();
+      if (resultUrl) URL.revokeObjectURL(resultUrl);
+      resultUrl = URL.createObjectURL(annotated);
+      result.src = resultUrl;
+
+      elapsed = performance.now() - started;
+      const instantFps = 1000 / Math.max(elapsed, 1);
+      smoothedFps = smoothedFps ? (smoothedFps * 0.8 + instantFps * 0.2) : instantFps;
+      fpsElement.textContent = `${smoothedFps.toFixed(1)} FPS`;
+      inferenceElement.textContent = `${Number(response.headers.get("X-Inference-Ms")).toFixed(1)} ms`;
+      objectsElement.textContent = response.headers.get("X-Detections") || "0";
+      message.hidden = true;
+    } catch (error) {
+      message.textContent = `Stream error: ${error.message}`;
+      message.hidden = false;
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    if (running) {
+      const delay = Math.max(0, MIN_FRAME_MS - elapsed);
+      setTimeout(processNextFrame, delay);
+    }
+  }
+
+  startButton.addEventListener("click", start);
+  stopButton.addEventListener("click", stop);
+  cameraSelect.addEventListener("change", () => { if (running) start(); });
+  window.addEventListener("beforeunload", stop);
+  if (!webcamContextAllowed) {
+    message.textContent =
+      `Webcam blocked for ${location.origin}: this page is not a secure browser context. `
+      + `Use ${suggestedLocalUrl} via SSH tunnel or HTTPS.`;
+    startButton.disabled = false;
+  } else if (!navigator.mediaDevices?.getUserMedia) {
+    startButton.disabled = true;
+    message.textContent = "This browser does not support webcam capture.";
+  } else {
+    updateCameraList().catch(() => {});
+  }
+</script>
+</body>
+</html>

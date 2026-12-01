@@ -1,0 +1,2 @@
+The model files are kept in the parent project's `models/` directory and are
+used by `server.py` through its shared project root.

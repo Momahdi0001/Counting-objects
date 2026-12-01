@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Object Counting — ROI Entry</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, sans-serif;
+      background: #10151c;
+      color: #e8edf2;
+    }
+    body { margin: 0; padding: 20px; }
+    main { max-width: 1100px; margin: auto; }
+    h1 { margin: 0 0 6px; font-size: clamp(1.3rem, 4vw, 2rem); }
+    p { color: #aebaca; margin: 0 0 14px; }
+    .controls {
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+      padding: 12px; margin: 12px 0; border: 1px solid #2a3543;
+      border-radius: 12px; background: #151d27;
+    }
+    button {
+      border: 0; border-radius: 8px; padding: 8px 14px;
+      font-weight: 700; cursor: pointer; font-size: 0.9rem;
+    }
+    #start { background: #36c98f; color: #092419; }
+    #stop { background: #e05b67; color: white; }
+    #reset { background: #f0a040; color: #1a0e00; }
+    button:disabled { opacity: .45; cursor: default; }
+    input, select { font-size: 0.9rem; }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(90px, 1fr));
+      gap: 8px; margin-bottom: 10px;
+    }
+    .stat {
+      background: #151d27; border: 1px solid #2a3543; border-radius: 10px;
+      padding: 8px 10px;
+    }
+    .stat b { display: block; font-size: 1.1rem; color: #7de4bd; }
+    .stat small { color: #aebaca; }
+    .layout {
+      display: flex; gap: 12px; flex-wrap: wrap;
+    }
+    .stage {
+      flex: 1 1 640px; position: relative; border: 1px solid #2a3543;
+      background: #06090d; border-radius: 12px; overflow: hidden;
+      min-height: 240px; display: grid; place-items: center;
+    }
+    video { display: none; }
+    #result { display: block; width: 100%; height: auto; }
+    #message { position: absolute; padding: 20px; text-align: center; color: #aebaca; }
+    .counts-panel {
+      flex: 0 0 260px; border: 1px solid #2a3543; background: #151d27;
+      border-radius: 12px; padding: 12px; max-height: 480px; overflow-y: auto;
+    }
+    .counts-panel h2 {
+      font-size: 1rem; margin: 0 0 8px; color: #7de4bd;
+    }
+    .counts-panel table {
+      width: 100%; border-collapse: collapse; font-size: 0.85rem;
+    }
+    .counts-panel th, .counts-panel td {
+      text-align: left; padding: 4px 6px; border-bottom: 1px solid #2a3543;
+    }
+    .counts-panel th { color: #aebaca; font-weight: 600; }
+    .counts-panel td.count { text-align: right; font-variant-numeric: tabular-nums; }
+    .note { font-size: .85rem; color: #aebaca; margin-top: 10px; }
+    code { background: #222c38; padding: 2px 5px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Object Counting — ROI Entry</h1>
+  <p>MobileNet-SSD detects objects on the NCS. Each object is tracked across frames. When its centroid enters the rectangular ROI zone, it is counted.</p>
+
+  <div class="controls">
+    <button id="start">Start laptop webcam</button>
+    <button id="stop" disabled>Stop</button>
+    <button id="reset" title="Reset all counters">Reset Counts</button>
+    <label>Confidence
+      <input id="threshold" type="range" min="0.25" max="0.90" step="0.05" value="0.55">
+      <span id="thresholdValue">55%</span>
+    </label>
+    <label>Camera
+      <select id="camera"><option value="">Default camera</option></select>
+    </label>
+  </div>
+
+  <div class="stats">
+    <div class="stat"><small>Round-trip rate</small><b id="fps">0.0 FPS</b></div>
+    <div class="stat"><small>NCS inference</small><b id="inference">— ms</b></div>
+    <div class="stat"><small>Detections</small><b id="detections">0</b></div>
+    <div class="stat"><small>Tracks</small><b id="tracks">0</b></div>
+    <div class="stat"><small>ROI entries</small><b id="crossings">0</b></div>
+  </div>
+
+  <div class="layout">
+    <div class="stage">
+      <video id="video" autoplay muted playsinline></video>
+      <canvas id="canvas" hidden></canvas>
+      <img id="result" alt="Annotated webcam frame with ROI zone">
+      <div id="message">Click "Start laptop webcam" and allow camera access.</div>
+    </div>
+    <div class="counts-panel">
+      <h2>Per-Class Counts</h2>
+      <table id="countsTable">
+        <thead><tr><th>Class</th><th class="count">Count</th></tr></thead>
+        <tbody><tr><td colspan="2" style="color:#aebaca">No objects counted yet</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <p class="note">The yellow rectangle is the counting zone. Objects are counted once per tracked entry and can be counted again after leaving and re-entering. Use <code>http://localhost:18082/</code> via SSH tunnel for webcam access.</p>
+</main>
+
+<script>
+  const startButton = document.querySelector("#start");
+  const stopButton = document.querySelector("#stop");
+  const resetButton = document.querySelector("#reset");
+  const video = document.querySelector("#video");
+  const canvas = document.querySelector("#canvas");
+  const result = document.querySelector("#result");
+  const message = document.querySelector("#message");
+  const threshold = document.querySelector("#threshold");
+  const thresholdValue = document.querySelector("#thresholdValue");
+  const cameraSelect = document.querySelector("#camera");
+  const fpsElement = document.querySelector("#fps");
+  const inferenceElement = document.querySelector("#inference");
+  const detectionsElement = document.querySelector("#detections");
+  const tracksElement = document.querySelector("#tracks");
+  const crossingsElement = document.querySelector("#crossings");
+  const countsTable = document.querySelector("#countsTable tbody");
+  const localWebcamHost = ["localhost", "127.0.0.1", "::1"].includes(location.hostname);
+  const webcamContextAllowed = window.isSecureContext || localWebcamHost;
+  const suggestedLocalPort = "18082";
+  const suggestedLocalUrl = `http://localhost:${suggestedLocalPort}/`;
+
+  let stream = null;
+  let running = false;
+  let resultUrl = null;
+  let smoothedFps = 0;
+  const MIN_FRAME_MS = 66;
+
+  threshold.addEventListener("input", () => {
+    thresholdValue.textContent = `${Math.round(Number(threshold.value) * 100)}%`;
+  });
+
+  async function updateCameraList() {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const cameras = devices.filter(device => device.kind === "videoinput");
+    const selected = cameraSelect.value;
+    cameraSelect.innerHTML = "";
+    cameras.forEach((camera, index) => {
+      const option = document.createElement("option");
+      option.value = camera.deviceId;
+      option.textContent = camera.label || `Camera ${index + 1}`;
+      cameraSelect.appendChild(option);
+    });
+    if (cameras.some(camera => camera.deviceId === selected)) {
+      cameraSelect.value = selected;
+    }
+  }
+
+  async function fetchCounts() {
+    try {
+      const resp = await fetch("/counts", { cache: "no-store" });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      renderCounts(data);
+    } catch (e) {
+      // Silently ignore — counts will update from headers too
+    }
+  }
+
+  function renderCounts(data) {
+    const perClass = data.per_class || {};
+    const entries = Object.entries(perClass).sort((a, b) => b[1].total - a[1].total);
+    if (entries.length === 0) {
+      countsTable.innerHTML = '<tr><td colspan="2" style="color:#aebaca">No objects counted yet</td></tr>';
+      return;
+    }
+    countsTable.innerHTML = entries.map(([label, counts]) =>
+      `<tr><td>${label}</td><td class="count">${counts.total}</td></tr>`
+    ).join("");
+  }
+
+  async function resetCounts() {
+    try {
+      await fetch("/reset", { method: "POST", cache: "no-store" });
+      countsTable.innerHTML = '<tr><td colspan="2" style="color:#aebaca">No objects counted yet</td></tr>';
+      crossingsElement.textContent = "0";
+    } catch (e) {
+      message.textContent = `Reset failed: ${e.message}`;
+      message.hidden = false;
+    }
+  }
+
+  function stop() {
+    running = false;
+    if (stream) {
+      stream.getTracks().forEach(track => track.stop());
+      stream = null;
+    }
+    startButton.disabled = false;
+    stopButton.disabled = true;
+    message.textContent = "Camera stopped.";
+    message.hidden = false;
+  }
+
+  async function start() {
+    stop();
+    if (!webcamContextAllowed) {
+      message.textContent =
+        `Camera access is blocked for ${location.origin}. Open `
+        + `${suggestedLocalUrl} through an SSH tunnel, or serve this page over HTTPS.`;
+      message.hidden = false;
+      return;
+    }
+    message.textContent = "Requesting laptop webcam access…";
+    const videoConstraints = {
+      width: { ideal: 640 },
+      height: { ideal: 480 },
+      frameRate: { ideal: 15, max: 30 }
+    };
+    if (cameraSelect.value) {
+      videoConstraints.deviceId = { exact: cameraSelect.value };
+    }
+
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: videoConstraints,
+        audio: false
+      });
+      video.srcObject = stream;
+      await video.play();
+      await updateCameraList();
+      canvas.width = video.videoWidth || 640;
+      canvas.height = video.videoHeight || 480;
+      running = true;
+      smoothedFps = 0;
+      startButton.disabled = true;
+      stopButton.disabled = false;
+      message.hidden = true;
+      processNextFrame();
+    } catch (error) {
+      message.textContent = `Camera error: ${error.message}`;
+      message.hidden = false;
+      startButton.disabled = false;
+    }
+  }
+
+  function canvasJpeg() {
+    const context = canvas.getContext("2d", { alpha: false });
+    context.drawImage(video, 0, 0, canvas.width, canvas.height);
+    return new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.55));
+  }
+
+  let countsPollCounter = 0;
+
+  async function processNextFrame() {
+    if (!running) return;
+    const started = performance.now();
+    let elapsed = 0;
+    try {
+      const jpeg = await canvasJpeg();
+      if (!jpeg) throw new Error("Could not encode webcam frame");
+      const response = await fetch(`/detect?threshold=${threshold.value}`, {
+        method: "POST",
+        headers: { "Content-Type": "image/jpeg" },
+        body: jpeg,
+        cache: "no-store"
+      });
+      if (!response.ok) {
+        throw new Error(`${response.status} ${await response.text()}`);
+      }
+      const annotated = await response.blob();
+      if (resultUrl) URL.revokeObjectURL(resultUrl);
+      resultUrl = URL.createObjectURL(annotated);
+      result.src = resultUrl;
+
+      elapsed = performance.now() - started;
+      const instantFps = 1000 / Math.max(elapsed, 1);
+      smoothedFps = smoothedFps ? (smoothedFps * 0.8 + instantFps * 0.2) : instantFps;
+      fpsElement.textContent = `${smoothedFps.toFixed(1)} FPS`;
+      inferenceElement.textContent = `${Number(response.headers.get("X-Inference-Ms")).toFixed(1)} ms`;
+      detectionsElement.textContent = response.headers.get("X-Detections") || "0";
+      tracksElement.textContent = response.headers.get("X-Tracks") || "0";
+      crossingsElement.textContent = response.headers.get("X-Crossings") || "0";
+      message.hidden = true;
+
+      // Poll /counts every 10 frames for full per-class breakdown
+      countsPollCounter++;
+      if (countsPollCounter >= 10) {
+        countsPollCounter = 0;
+        fetchCounts();
+      }
+    } catch (error) {
+      message.textContent = `Stream error: ${error.message}`;
+      message.hidden = false;
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+    if (running) {
+      const delay = Math.max(0, MIN_FRAME_MS - elapsed);
+      setTimeout(processNextFrame, delay);
+    }
+  }
+
+  startButton.addEventListener("click", start);
+  stopButton.addEventListener("click", stop);
+  resetButton.addEventListener("click", resetCounts);
+  cameraSelect.addEventListener("change", () => { if (running) start(); });
+  window.addEventListener("beforeunload", stop);
+  if (!webcamContextAllowed) {
+    message.textContent =
+      `Webcam blocked for ${location.origin}: this page is not a secure browser context. `
+      + `Use ${suggestedLocalUrl} via SSH tunnel or HTTPS.`;
+    startButton.disabled = false;
+  } else if (!navigator.mediaDevices?.getUserMedia) {
+    startButton.disabled = true;
+    message.textContent = "This browser does not support webcam capture.";
+  } else {
+    updateCameraList().catch(() => {});
+  }
+</script>
+</body>
+</html>
